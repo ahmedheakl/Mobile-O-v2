@@ -1,0 +1,12 @@
+
+numpy
+Pillow
+transformers==4.57.3
+diffusers
+accelerate
+gradio
+safetensors
+datasets
+peft
+tqdm
+einops
