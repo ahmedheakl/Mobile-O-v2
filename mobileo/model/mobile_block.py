@@ -177,6 +177,56 @@ class SequenceRefinementBlock(nn.Module):
         return x
 
 
+class TransformerRefinementBlock(nn.Module):
+    """Pre-norm transformer block for global sequence mixing.
+
+    The depthwise-conv refiners only mix within a kernel_size window; this block
+    gives the projector a global receptive field over the VLM token sequence
+    before it is projected to the DiT conditioning dimension.
+
+    The residual branches are zero-initialised (`gamma`), so at init the block is
+    an exact identity and the projector behaves like the conv-only version.
+    """
+
+    def __init__(self, channels, num_heads=8, mlp_ratio=4.0, dropout=0.0):
+        super().__init__()
+        assert channels % num_heads == 0, (
+            f"channels ({channels}) must be divisible by num_heads ({num_heads})"
+        )
+        self.norm1 = nn.LayerNorm(channels)
+        self.attn = nn.MultiheadAttention(
+            embed_dim=channels,
+            num_heads=num_heads,
+            dropout=dropout,
+            batch_first=True,
+        )
+        self.norm2 = nn.LayerNorm(channels)
+        hidden = int(channels * mlp_ratio)
+        self.mlp = nn.Sequential(
+            nn.Linear(channels, hidden),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(hidden, channels),
+        )
+        # LayerScale, zero-init -> identity at step 0
+        self.gamma1 = nn.Parameter(torch.zeros(channels))
+        self.gamma2 = nn.Parameter(torch.zeros(channels))
+
+    def forward(self, x, key_padding_mask=None):
+        """
+        Args:
+            x: [B, N, C]
+            key_padding_mask: [B, N] bool, True at positions to IGNORE
+        Returns:
+            [B, N, C]
+        """
+        h = self.norm1(x)
+        h, _ = self.attn(h, h, h, key_padding_mask=key_padding_mask, need_weights=False)
+        x = x + self.gamma1 * h
+        x = x + self.gamma2 * self.mlp(self.norm2(x))
+        return x
+
+
 class LayerwiseMobileFusion(nn.Module):
     """1D sequence-based fusion - NO spatial assumptions."""
     def __init__(
@@ -185,7 +235,10 @@ class LayerwiseMobileFusion(nn.Module):
         input_dim=896,
         hidden_dim=512,
         output_dim=2304,
-        num_refinement_blocks=2
+        num_refinement_blocks=2,
+        num_transformer_layers=2,
+        num_heads=8,
+        mlp_ratio=4.0,
     ):
         super().__init__()
         self.num_layers = num_layers
@@ -211,6 +264,13 @@ class LayerwiseMobileFusion(nn.Module):
             for _ in range(num_refinement_blocks)
         ])
         
+        # Stage 2b: global sequence mixing (conv refiners are local-only)
+        self.num_transformer_layers = num_transformer_layers
+        self.transformer_refiners = nn.ModuleList([
+            TransformerRefinementBlock(hidden_dim, num_heads=num_heads, mlp_ratio=mlp_ratio)
+            for _ in range(num_transformer_layers)
+        ])
+
         # Stage 3: Output projection
         self.output_proj = nn.Sequential(
             nn.Linear(hidden_dim, output_dim),
@@ -220,10 +280,17 @@ class LayerwiseMobileFusion(nn.Module):
         #with torch.no_grad():
         #    self.layer_weights.data = torch.linspace(0.8, 1.2, num_layers)
     
-    def forward(self, hidden_states_list: List[torch.Tensor]) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states_list: List[torch.Tensor],
+        attention_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """
         Args:
             hidden_states_list: List of [B, N, D] tensors (variable N is OK!)
+            attention_mask: optional [B, N] with 1 for real tokens, 0 for padding.
+                Only used by the transformer refiners; the conv path is local and
+                unaffected. Strongly recommended when the batch contains padding.
         Returns:
             [B, N, output_dim] - preserves sequence length
         """
@@ -244,7 +311,16 @@ class LayerwiseMobileFusion(nn.Module):
         # Stage 2: 1D sequence refinement
         for refiner in self.sequence_refiners:
             fused = refiner(fused)  # [B, N, hidden_dim]
-        
+
+        # Stage 2b: global mixing
+        if len(self.transformer_refiners) > 0:
+            key_padding_mask = None
+            if attention_mask is not None:
+                # nn.MultiheadAttention wants True == "ignore this position"
+                key_padding_mask = ~attention_mask.bool()
+            for refiner in self.transformer_refiners:
+                fused = refiner(fused, key_padding_mask=key_padding_mask)
+
         # Stage 3: Project to output
         output = self.output_proj(fused)  # [B, N, output_dim]
         
@@ -283,6 +359,9 @@ class MobileConditioningProjector(nn.Module):
         num_layers: int = 8,
         num_refinement_blocks: int = 2,
         spatial_size: int = 24,
+        num_transformer_layers: int = 2,
+        num_heads: int = 8,
+        mlp_ratio: float = 4.0,
     ):
         """
         Args:
@@ -299,13 +378,15 @@ class MobileConditioningProjector(nn.Module):
         self.output_dim = output_dim
         self.num_layers = num_layers
         self.num_refinement_blocks = num_refinement_blocks
-        
+        self.num_transformer_layers = num_transformer_layers
+
         print(f"[Mobile Conditioning] Initializing:")
         print(f"  Input:  {input_dim}")
         print(f"  Hidden: {hidden_dim}")
         print(f"  Output: {output_dim}")
         print(f"  Fusing last {num_layers} VLM layers")
         print(f"  Refinement blocks: {num_refinement_blocks}")
+        print(f"  Transformer layers: {num_transformer_layers} (heads={num_heads}, mlp_ratio={mlp_ratio})")
         
         # Main fusion module
         self.fusion = LayerwiseMobileFusion(
@@ -314,9 +395,16 @@ class MobileConditioningProjector(nn.Module):
             hidden_dim=hidden_dim,
             output_dim=output_dim,
             num_refinement_blocks=num_refinement_blocks,
+            num_transformer_layers=num_transformer_layers,
+            num_heads=num_heads,
+            mlp_ratio=mlp_ratio,
         )
         
-    def forward(self, hidden_states: Union[torch.Tensor, List[torch.Tensor], Tuple[torch.Tensor]]) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: Union[torch.Tensor, List[torch.Tensor], Tuple[torch.Tensor]],
+        attention_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         """
         Args:
             hidden_states: Can be either:
@@ -361,8 +449,8 @@ class MobileConditioningProjector(nn.Module):
                 )
         
         # Process through fusion module
-        output = self.fusion(hidden_states_list)
-        
+        output = self.fusion(hidden_states_list, attention_mask=attention_mask)
+
         return output
     
     def get_layer_importance(self) -> torch.Tensor:
@@ -399,6 +487,3 @@ class MobileConditioningProjector(nn.Module):
             metrics[f'layer_{layer_idx}_weight'] = w.item()
         
         return metrics
-
-
-

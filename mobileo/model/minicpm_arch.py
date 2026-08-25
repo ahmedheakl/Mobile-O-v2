@@ -79,6 +79,8 @@ class MobileOMetaModel:
                 hidden_dim=512,
                 output_dim=2304,
                 num_layers=num_layers,
+                num_transformer_layers=getattr(src, "mcp_transformer_layers",
+                                               getattr(self.config, "mcp_transformer_layers", 2)),
             )
         if getattr(self, "dit", None) is None:
             self.dit = build_sana(src)

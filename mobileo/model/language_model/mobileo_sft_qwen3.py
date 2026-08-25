@@ -117,7 +117,9 @@ class mobileoMiniSFTForCausalLM(MiniCPMV4_6PreTrainedModel, MobileOMetaForCausal
         timesteps = sched.timesteps[indices].to(device=latents.device)
         sigmas = self.get_sigmas(timesteps, latents.device, n_dim=latents.ndim, dtype=latents.dtype)
         noisy_latents = (1.0 - sigmas) * latents + sigmas * noise
-        cond_full = self.get_model().diffusion_connector(img_hidden_states)  # [B, L, 2304]
+        cond_full = self.get_model().diffusion_connector(
+            img_hidden_states, attention_mask=attention_mask
+        )  # [B, L, 2304]
         am = attention_mask.bool()                                           # [B, L], True = real
 
         # gather real tokens per row, right-pad the conditioning

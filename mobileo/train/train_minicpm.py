@@ -154,6 +154,7 @@ class ModelArguments:
     pretrain_gen_mlp_adapter: Optional[str] = field(default=None)
     vision_tower_pretrained: Optional[str] = field(default=None)
     mm_projector_type: Optional[str] = field(default="linear")
+    mcp_transformer_layers: Optional[int] = field(default=2)
     mm_use_im_start_end: bool = field(default=False)
     mm_use_im_patch_token: bool = field(default=True)
     mm_patch_merge_type: Optional[str] = field(default="flat")

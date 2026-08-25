@@ -61,9 +61,11 @@ def sample_images(model, tokenizer, prompts, num_steps=20, guidance_scale=1.5, s
         output_hidden_states=True,
     )
     hidden = out.hidden_states
+    cond_attn = attn
     if guidance_scale != 1.0:
         hidden = tuple(torch.cat([torch.zeros_like(h), h], dim=0) for h in hidden)
-    encoder_hidden_states = inner.diffusion_connector(hidden).float()
+        cond_attn = torch.cat([attn, attn], dim=0)
+    encoder_hidden_states = inner.diffusion_connector(hidden, attention_mask=cond_attn).float()
 
     dit, vae = inner.dit, inner.vae
     # private scheduler copy: set_timesteps() mutates timesteps/sigmas in place, and the
